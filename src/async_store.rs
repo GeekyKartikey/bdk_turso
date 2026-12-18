@@ -124,32 +124,29 @@ impl Options {
         self
     }
 
-    /// Set the behavior used by every transaction opened through this store.
+    /// Choose the default transaction behavior for this store.
     ///
-    /// Turso stores one [`TransactionBehavior`] per connection, and a later call replaces the
-    /// earlier value, so the four behaviors are mutually exclusive rather than composable. Calling
-    /// this method more than once is allowed and the last call wins.
+    /// Each call replaces the previous choice.
     ///
-    /// - [`TransactionBehavior::Deferred`] (the default) starts the transaction on first access.
-    /// - [`TransactionBehavior::Immediate`] acquires the write lock at `BEGIN`.
-    /// - [`TransactionBehavior::Exclusive`] prevents other connections from reading while the
-    ///   transaction is open.
-    /// - [`TransactionBehavior::Concurrent`] allows parallel writers with conflicts detected at
-    ///   commit.
+    /// | Behavior | Effect |
+    /// | --- | --- |
+    /// | [`TransactionBehavior::Deferred`] (default) | Start on first access. |
+    /// | [`TransactionBehavior::Immediate`] | Acquire the write lock at `BEGIN`. |
+    /// | [`TransactionBehavior::Exclusive`] | Block other readers until the transaction ends. |
+    /// | [`TransactionBehavior::Concurrent`] | Allow parallel writers and detect conflicts at commit. |
     ///
-    /// Selecting `Concurrent` switches a local database to MVCC journal mode when the store is
-    /// opened and enables Turso's MVCC passive-checkpoint behavior. Turso rejects DDL inside
-    /// `BEGIN CONCURRENT`, so [`Store::migrate`] uses a `Deferred` transaction and
-    /// [`Store::migrate_to`] uses `Deferred` for the source and `Immediate` for the destination.
-    /// `Concurrent` is rejected by remote sync stores.
-    /// The other behaviors enable Turso's multi-process WAL coordinator for file-backed local
-    /// databases, so several operating-system processes can share the same database file. The
-    /// crate's read and write queries otherwise run under the selected behavior.
+    /// **Local storage.** `Concurrent` enables MVCC and passive checkpointing when the database
+    /// opens. Other modes enable multi-process WAL for file-backed databases. Remote stores
+    /// reject `Concurrent`.
     ///
-    /// Network writes are the exception: [`Store::write_network`] and network-bearing
-    /// [`Store::write_changeset`] calls upgrade `Deferred` and `Concurrent` to `Immediate` so the
-    /// network check and insert happen under the write lock. A configured `Exclusive` behavior is
-    /// preserved.
+    /// **Exceptions**
+    ///
+    /// - **Schema changes.** Turso rejects DDL inside `BEGIN CONCURRENT`. [`Store::migrate`]
+    ///   uses `Deferred`. [`Store::migrate_to`] uses `Deferred` on the source and `Immediate`
+    ///   on the destination.
+    /// - **Network writes.** `Store::write_network` and `Store::write_changeset` with a network
+    ///   upgrade `Deferred` and `Concurrent` to `Immediate` to check and insert under one write
+    ///   lock. They preserve `Exclusive`.
     pub fn with_transaction_behavior(mut self, behavior: TransactionBehavior) -> Self {
         self.transaction_behavior = Some(behavior);
         self
@@ -799,26 +796,26 @@ impl Store {
         Ok(())
     }
 
-    /// Delete all rows from the tables managed by this crate.
+    /// Clear managed rows in one transaction and keep the store open for reuse.
     ///
-    /// Every table created by [`Store::migrate`] is cleared when it exists: `block`, `tx`,
-    /// `txout`, `anchor`, `keychain`, `keychain_last_revealed`, `keychain_script_pubkey`,
-    /// `network`, `locked_outpoint`, and `psbt`. Features are discovered from the database, so a
-    /// table created by an earlier build with the `wallet` or `psbt` feature enabled is cleared
-    /// even when the current build does not create it.
+    /// # Behavior
     ///
-    /// All deletes run in one transaction. A failure before the commit leaves the previous data
-    /// intact. The schema, indexes, connection, and options are unchanged, so the store can be
-    /// used immediately after a successful wipe. Wiping a store that has not been migrated is a
-    /// no-op.
+    /// - Clear existing `block`, `tx`, `txout`, `anchor`, `keychain`, `keychain_last_revealed`,
+    ///   `keychain_script_pubkey`, `network`, `locked_outpoint` and `psbt` tables, even if an
+    ///   earlier build created them with features now disabled.
+    /// - Keep the schema, indexes, connection and options. An unmigrated store has no rows to clear.
+    /// - On remote stores, pull before deleting and push after the local commit.
     ///
-    /// This is a logical wipe, not a secure erase. SQLite and Turso may retain old bytes in WAL
-    /// files, free pages, filesystem snapshots, or SSD wear-leveling. Destroy the encryption key
-    /// or securely erase the database files when cryptographic erasure is required.
+    /// # Errors
     ///
-    /// Remote stores pull before wiping, commit locally, and then push the deletion to Turso
-    /// Cloud. If the upload fails, the local cache is already wiped and the returned
-    /// [`Error::RemotePush`] can be retried with [`Store::push`].
+    /// - A failure before commit leaves the previous data intact.
+    /// - On `Error::RemotePush` the local deletion has committed. Retry the upload with [`Store::push`].
+    ///
+    /// # Notes
+    ///
+    /// A logical wipe may leave bytes in WAL files, free pages, filesystem snapshots or SSD
+    /// storage due to wear leveling. Destroy the encryption key or securely erase the database
+    /// files when stronger erasure is required.
     pub async fn wipe(&self) -> Result<(), Error> {
         let mut conn = self
             .connect_with_behavior(TransactionBehavior::Deferred)
@@ -834,27 +831,42 @@ impl Store {
         Ok(())
     }
 
-    /// Copy tables, indexes, and rows present in this store to `destination` without running schema
-    /// migrations.
+    /// Copy user tables, rows and indexes to `destination` without running schema migrations.
     ///
-    /// Existing tables must have compatible column definitions. Source rows replace destination
-    /// rows on key conflicts, while destination-only rows and tables remain. Indexes are copied
-    /// after rows are transferred; an index that already exists in the destination must have the
-    /// same definition. The destination is expected to be empty, though merging into an existing
-    /// store is supported. A migration is rejected if both stores have different persisted wallet
-    /// networks. The transfer is atomic on the destination; the source is unchanged.
-    /// Feature-gated tables are discovered from the database itself, so this also works when the
-    /// stores were opened with different features or wrapped with [`Store::from_database`].
-    /// Internal SQLite and Turso tables are not copied. Both the source and destination are read
-    /// through their own transactions, and remote stores pull before access. The destination is
-    /// pushed after the local transaction commits; a failed remote push may leave the destination's
-    /// local cache updated.
+    /// # Behavior
     ///
-    /// Both connections use a transaction behavior that supports DDL. The source is read-only and
-    /// uses `Deferred`; the destination uses `Immediate` so the network check and the copied rows
-    /// run under the write lock, which prevents a concurrent writer from changing the destination
-    /// between the check and the insert. Turso rejects DDL inside `BEGIN CONCURRENT`, so
-    /// `Immediate` is used instead.
+    /// - Prefer an empty destination. When merging, source rows replace rows with matching
+    ///   keys. Destination-only rows and tables remain. Indexes are copied after the rows.
+    /// - Discover tables from the database, including feature-gated tables and stores wrapped
+    ///   with [`Store::from_database`]. Skip internal SQLite and Turso tables.
+    /// - Pull remote stores before access and push the destination after its local commit.
+    ///
+    /// # Errors
+    ///
+    /// - Incompatible column definitions or conflicting index definitions prevent migration.
+    /// - Different persisted wallet networks return [`Error::NetworkMismatch`].
+    /// - The destination transaction is atomic. If the subsequent push fails, retry with
+    ///   `destination.push().await`. The local copy has already committed.
+    ///
+    /// # Notes
+    ///
+    /// The source stays unchanged. It uses a read-only `Deferred` transaction. The destination
+    /// uses `Immediate` to hold the write lock across the network check and row transfer.
+    /// Both modes support DDL, which Turso rejects inside `BEGIN CONCURRENT`.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use bdk_turso::{Error, Store};
+    ///
+    /// async fn copy_store(source: &Store, destination: &Store) -> Result<(), Error> {
+    ///     match source.migrate_to(destination).await {
+    ///         #[cfg(feature = "remote")]
+    ///         Err(Error::RemotePush(_)) => destination.push().await,
+    ///         result => result,
+    ///     }
+    /// }
+    /// ```
     pub async fn migrate_to(&self, destination: &Store) -> Result<(), Error> {
         let mut source_conn = self
             .connect_with_behavior(TransactionBehavior::Deferred)
