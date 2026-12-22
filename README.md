@@ -87,7 +87,7 @@ Replace the descriptor placeholders with valid descriptors. See the [detailed cr
 
 ## Important warnings
 
-- PSBT persistence requires local at-rest encryption; unencrypted and remote stores are rejected.
+- PSBT persistence requires at-rest encryption for local stores. See [PSBT persistence](README.crate.md#psbt-persistence) for remote cache guidance.
 - `Store::wipe()` is a logical delete, not a secure erase.
 - Do not call `bdk_sqlite::Store::migrate()` on a `bdk_turso` database; it can erase existing wallet state.
 

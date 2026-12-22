@@ -306,7 +306,7 @@ cargo test --features remote --test persistence remote_store_syncs_changesets_be
 
 Enable `psbt` to store partially signed transactions independently of the `wallet` feature. With `psbt` enabled, `Store::migrate()` creates the `psbt` table.
 
-- **Encryption.** Open the store with `Options::with_encryption` to protect partial signatures. Both methods return `Error::PsbtRequiresEncryption` for unencrypted stores, remote stores and stores wrapped with `Store::from_database` (whose encryption settings are unknown).
+- **Encryption.** Local stores require `Options::with_encryption`. Both methods return `Error::PsbtRequiresEncryption` for unencrypted local stores and stores opened with `Store::from_database`, whose encryption settings are unknown. Remote sync stores support PSBTs. Turso Cloud encryption covers the cloud database when configured. Protect the local cache separately.
 - **Write.** `write_psbt` stores the full PSBT, including signing metadata, and returns the txid of the unsigned transaction.
 - **Replace.** Saving the signed version under the same txid replaces the unsigned version. See [Persistence conflict behavior](#persistence-conflict-behavior).
 - **Read.** `read_psbt` returns `Ok(None)` for an unknown txid.
@@ -352,7 +352,7 @@ async fn clear(store: &bdk_turso::Store) -> Result<(), bdk_turso::Error> {
 - **Cleared.** All rows in `block`, `tx`, `txout`, `anchor`, wallet tables and `psbt`, including tables created by earlier builds with other features enabled. An unmigrated store has nothing to clear.
 - **Kept.** The schema, indexes, options and encryption settings remain available.
 - **Before commit.** All deletes share one transaction. A failure leaves the previous data intact.
-- **Remote stores.** The store pulls first, commits the deletion locally, then pushes. On `Error::RemotePush` the cache is already empty. Retry with `store.push().await`.
+- **Remote stores.** The store pulls first, commits the deletion locally, then pushes. If it returns `Error::RemotePush`, the deletion of managed rows has already committed. Retry the upload with `store.push().await`.
 
 **Secure erasure.** A logical wipe can leave bytes in WAL files, free pages, filesystem snapshots or SSD storage due to wear leveling. For stronger erasure, destroy the encryption key or securely erase the database files.
 
